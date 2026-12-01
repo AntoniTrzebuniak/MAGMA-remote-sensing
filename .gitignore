@@ -230,3 +230,4 @@ Reykjanes_data_inventory/data/
 *.gpkg-wal
 
 **/.vscode/
+!Reykjanes_data_inventory/manifest/
