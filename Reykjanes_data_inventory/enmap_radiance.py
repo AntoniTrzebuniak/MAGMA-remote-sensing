@@ -15,6 +15,8 @@ from download import GCS, ROOT, gcs
 warnings.filterwarnings("ignore", category=FutureWarning)
 OUT_PREFIX = f"{GCS['prefix']}/derived/enmap_radiance/L1C"
 PROBE_NM = (1650, 2200)
+UNIT = "W m-2 sr-1 nm-1"
+SAT_DN = 65535
 
 
 def band_table(xml_bytes):
@@ -42,6 +44,7 @@ def band_table(xml_bytes):
 def process(r, src_key, meta_key, out_key, workdir):
     t = time.time()
     table, sun, unit = band_table(gcs().blob(meta_key).download_as_bytes(timeout=300))
+    unit = unit or UNIT
     with tempfile.TemporaryDirectory(dir=workdir) as tmp:
         dn_path, out_path = Path(tmp) / "dn.tif", Path(tmp) / "rad.tif"
         gcs().blob(src_key).download_to_filename(str(dn_path), timeout=600)
@@ -49,6 +52,11 @@ def process(r, src_key, meta_key, out_key, workdir):
             if len(table) != src.count:
                 raise ValueError(f"METADATA ma {len(table)} pasm, obraz {src.count}")
             dn = src.read()
+            dn_max = int(dn.max())
+            if dn_max <= 255:
+                raise ValueError(f"DN max = {dn_max} we wszystkich pasmach (dane 8-bitowe?) - plik podejrzany, pomijam")
+            probe = {nm: int((table.wavelength_nm - nm).abs().idxmin()) for nm in PROBE_NM}
+            sat = {nm: int((dn[i] == SAT_DN).sum()) for nm, i in probe.items()}
             bad = dn == src.nodata if src.nodata is not None else None
             gain = table.gain.to_numpy(np.float32)[:, None, None]
             offset = table.offset.to_numpy(np.float32)[:, None, None]
@@ -67,17 +75,19 @@ def process(r, src_key, meta_key, out_key, workdir):
             out.update_tags(PRODUCT_ID=r.product_id, DATETIME_UTC=r.datetime_utc, DAY_NIGHT=r.day_night,
                             PASS_ID=r.pass_id, PRIORITY=r.priority, EVENT=r.event if isinstance(r.event, str) else "",
                             SUN_ELEVATION=sun or "", RADIANCE_UNIT=unit, FORMULA="L = GainOfBand * DN + OffsetOfBand",
+                            SATURATION=f"DN={SAT_DN} nasycone, radiancja to dolna granica",
                             SOURCE=f"gs://{GCS['bucket']}/{src_key}")
             for i, b in enumerate(table.itertuples(), 1):
                 out.set_band_description(i, f"{b.wavelength_nm:.2f} nm")
                 out.update_tags(i, WAVELENGTH_NM=b.wavelength_nm, FWHM_NM=b.fwhm_nm, GAIN=b.gain, OFFSET=b.offset)
         stats = dict(product_id=r.product_id, datetime_utc=r.datetime_utc, day_night=r.day_night, event=r.event,
-                     sun_elevation=sun, unit=unit, valid_frac=float(np.isfinite(rad[0]).mean()))
+                     sun_elevation=sun, unit=unit, valid_frac=float(np.isfinite(rad[0]).mean()), dn_max=dn_max)
         for nm in PROBE_NM:
             i = int((table.wavelength_nm - nm).abs().idxmin())
             v = rad[i][np.isfinite(rad[i])]
             stats[f"p99_9_{nm}nm"] = float(np.percentile(v, 99.9)) if v.size else np.nan
             stats[f"max_{nm}nm"] = float(v.max()) if v.size else np.nan
+            stats[f"sat_px_{nm}nm"] = sat[nm]
         del rad
         gcs().blob(out_key).upload_from_filename(str(out_path), timeout=600)
         stats["mb"] = round(out_path.stat().st_size / 1e6, 1)
@@ -128,7 +138,7 @@ def main():
                 s = f.result()
                 stats.append(s)
                 print(f"  [{i}/{len(todo)}] {short} {s['day_night']}: {s['mb']} MB, {s['s']} s, "
-                      f"max 2200 nm = {s['max_2200nm']:.4g}", flush=True)
+                      f"DN max {s['dn_max']}, max 2200 nm = {s['max_2200nm']:.4g}, nasycone px 2200 nm: {s['sat_px_2200nm']}", flush=True)
             except Exception as e:
                 failed.append(dict(product_id=pid, error=str(e)[:300]))
                 print(f"  ! [{i}/{len(todo)}] {short}: {str(e)[:200]}", flush=True)

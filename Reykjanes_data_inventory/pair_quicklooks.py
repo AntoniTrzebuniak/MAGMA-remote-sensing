@@ -57,7 +57,13 @@ def mosaic(parts):
 
 def mtl(dst):
     text = gcs().blob(key(dst)).download_as_bytes(timeout=300).decode()
-    return {k: float(v) for k, v in re.findall(r"(\w+)\s*=\s*([-+0-9.Ee]+)\s*$", text, re.M)}
+    out = {}
+    for k, v in re.findall(r"^\s*(\w+)\s*=\s*(.+?)\s*$", text, re.M):
+        try:
+            out[k] = float(v)
+        except ValueError:
+            pass
+    return out
 
 
 def bt(dn, m, b):
@@ -270,8 +276,9 @@ def main():
     old = pd.read_csv(auto_p) if auto_p.exists() and not a.overwrite else pd.DataFrame(columns=["pair", "error"])
     ok = set(old[old.error.fillna("") == ""].pair)
     todo = pairs[~pairs.pair.isin(ok) | ~pairs.pair.map(lambda s: (qdir / f"{s}.png").exists())]
+    ready = len(pairs) - len(todo)
     todo = todo.head(a.limit) if a.limit else todo
-    print(f"Do zrobienia: {len(todo)}, gotowych: {len(pairs) - len(todo)}")
+    print(f"Do zrobienia teraz: {len(todo)}, gotowych wcześniej: {ready}")
 
     res = []
     with ThreadPoolExecutor(a.workers) as ex:

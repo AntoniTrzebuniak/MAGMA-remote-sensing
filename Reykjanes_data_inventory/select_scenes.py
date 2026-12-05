@@ -23,15 +23,16 @@ def load(name):
     return d
 
 
-def utc(ev, col, fallback):
+def utc(ev, col, day, fallback):
     if col not in ev:
         return fallback
-    return pd.to_datetime(ev[col], utc=True, errors="coerce").dt.tz_localize(None).fillna(fallback)
+    t = pd.to_datetime(day.dt.strftime("%Y-%m-%d") + " " + ev[col].astype(str), errors="coerce")
+    return t.fillna(fallback)
 
 
 def add_phase(d, ev, cooling_days):
     d["phase"], d["event"] = "background", ""
-    ev = ev.assign(t0=utc(ev, "start_utc", ev.start), t1=utc(ev, "end_utc", ev.end + pd.Timedelta(days=1)))
+    ev = ev.assign(t0=utc(ev, "start_utc", ev.start, ev.start), t1=utc(ev, "end_utc", ev.end, ev.end + pd.Timedelta(days=1)))
     for e in ev.itertuples():
         m = (d.t >= e.t1) & (d.t < e.t1 + pd.Timedelta(days=cooling_days))
         d.loc[m, ["phase", "event"]] = ["cooling", e.name]
