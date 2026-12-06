@@ -2,12 +2,15 @@ import argparse
 import re
 import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from functools import lru_cache
 
+import geopandas as gpd
 import numpy as np
 import pandas as pd
 import rasterio
 from matplotlib.colors import Normalize, PowerNorm, TwoSlopeNorm
 from matplotlib.figure import Figure
+from rasterio.features import rasterize
 from rasterio.io import MemoryFile
 from rasterio.transform import from_origin
 from rasterio.warp import Resampling, reproject
@@ -25,6 +28,7 @@ LEFT, TOP = np.floor(_l / RES) * RES, np.ceil(_t / RES) * RES
 W, H = int(np.ceil((_r - LEFT) / RES)), int(np.ceil((TOP - _b) / RES))
 GRID = from_origin(LEFT, TOP, RES, RES)
 EXTENT = [LEFT, LEFT + W * RES, TOP - H * RES, TOP]
+LAVA_BUFFER = 300
 REVIEW = ["lava_in_swath", "clear_over_lava_ls", "clear_over_lava_enmap", "plume", "saturation",
           "offset_m", "phase_ok", "usable_for", "notes"]
 
@@ -72,15 +76,27 @@ def bt(dn, m, b):
         return m[f"K2_CONSTANT_BAND_{b}"] / np.log(m[f"K1_CONSTANT_BAND_{b}"] / rad + 1) - 273.15
 
 
-def hot(a):
+@lru_cache(maxsize=1)
+def lava_zone():
+    lava = gpd.read_file(ROOT / "ref" / "lava_outlines.gpkg", layer="outlines").to_crs(CRS)
+    shapes_ = [(g, 1) for g in lava.geometry.buffer(LAVA_BUFFER)]
+    return rasterize(shapes_, out_shape=(H, W), transform=GRID, fill=0, dtype="uint8").astype(bool)
+
+
+def hot(a, zone=None, rel=0.05):
     v = a[np.isfinite(a)]
     if v.size < 100:
         return np.zeros(a.shape, bool), np.nan
     med = np.median(v)
     mad = 1.4826 * np.median(np.abs(v - med))
     low = v[v <= np.percentile(v, 99)]
-    thr = med + max(10 * mad, 5 * low.std(), 1e-6)
-    return np.nan_to_num(a, nan=-np.inf) > thr, thr
+    z = v if zone is None else a[np.isfinite(a) & zone]
+    top = np.partition(z, -10)[-10] if z.size >= 10 else med
+    if z.size >= 10 and (z >= 0.98 * top).sum() >= 30:
+        rel = max(rel, 0.3)
+    thr = max(med + max(10 * mad, 5 * low.std(), 1e-6), med + rel * (top - med))
+    m = np.nan_to_num(a, nan=-np.inf) > thr
+    return (m if zone is None else m & zone), thr
 
 
 def centroid(mask, w):
@@ -171,8 +187,9 @@ def process(p, m, qdir):
     en, ls = enmap_pass(m, p.pass_id), landsat_pass(m, p.ls_pass)
     if en is None or ls is None:
         return dict(pair=p.pair, error="brak plików EnMAP" if en is None else "brak plików Landsat")
-    e_hot, e_thr = hot(en["r2200"])
-    l_hot, l_thr = hot(ls["b7"])
+    zone = lava_zone()
+    e_hot, e_thr = hot(en["r2200"], zone)
+    l_hot, l_thr = hot(ls["b7"], zone)
     both = np.isfinite(en["r2200"]) & np.isfinite(ls["b7"])
     btd = ls["bt10"] - ls["bt11"] if ls["bt11"] is not None else None
     v10 = ls["bt10"][np.isfinite(ls["bt10"])]
@@ -235,6 +252,8 @@ def process(p, m, qdir):
             show(ax[2, j], a_, f"zbliżenie ±{ZOOM / 1000:.0f} km: {t_} (czerw. EnMAP, cyjan LS)", cm, nm)
             contour(ax[2, j], e_hot, "red")
             contour(ax[2, j], l_hot, "cyan")
+            ax[2, j].contour(zone.astype(float), levels=[0.5], colors="white", linewidths=0.6,
+                             linestyles="dashed", extent=EXTENT, origin="upper")
             ax[2, j].set_xlim(cx - ZOOM, cx + ZOOM)
             ax[2, j].set_ylim(cy - ZOOM, cy + ZOOM)
     else:
@@ -251,6 +270,7 @@ def main():
     ap.add_argument("--max-dt", type=float, default=6)
     ap.add_argument("--workers", type=int, default=3)
     ap.add_argument("--limit", type=int)
+    ap.add_argument("--pairs", nargs="*", help="tylko te pary, np. 01_20220807 05_20220823")
     ap.add_argument("--overwrite", action="store_true")
     a = ap.parse_args()
 
@@ -276,6 +296,8 @@ def main():
     old = pd.read_csv(auto_p) if auto_p.exists() and not a.overwrite else pd.DataFrame(columns=["pair", "error"])
     ok = set(old[old.error.fillna("") == ""].pair)
     todo = pairs[~pairs.pair.isin(ok) | ~pairs.pair.map(lambda s: (qdir / f"{s}.png").exists())]
+    if a.pairs:
+        todo = pairs[pairs.pair.isin(a.pairs)]
     ready = len(pairs) - len(todo)
     todo = todo.head(a.limit) if a.limit else todo
     print(f"Do zrobienia teraz: {len(todo)}, gotowych wcześniej: {ready}")

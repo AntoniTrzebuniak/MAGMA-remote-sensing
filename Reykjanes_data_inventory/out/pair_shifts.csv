@@ -1,0 +1,21 @@
+pair,status,dx_m,dy_m,shift_px,r_before,r_after,iou_before,iou_after,win_px,usable_for
+01_20220807,ok,558.0,82.5,18.8,0.604,0.841,0.33,0.621,23345,geometria/zasięg; jakościowo
+03_20220815,ok,15.0,-96.0,3.24,0.576,0.799,0.242,0.418,12840,geometria/zasięg; jakościowo
+05_20220823,ok,19.5,-49.5,1.77,0.616,0.929,0.482,0.717,155556,radiometria (bez nasycenia); stygnięcie
+08_20220831,ok,-28.5,-30.0,1.38,0.257,0.27,0.171,0.196,165612,jakościowo (granica wykrywalności stygnięcia)
+09_20230710,ok,-97.5,-67.5,3.95,0.869,0.897,0.69,0.692,16470,jakościowo; geometria po ograniczeniu do lawy
+10_20230717,ok,54.0,-79.5,3.2,0.758,0.899,0.523,0.723,19550,geometria/zasięg
+11_20230724,ok,250.5,-124.5,9.32,0.496,0.808,0.431,0.392,29944,jakościowo
+12_20230726,ok,-10.5,-12.0,0.53,0.837,0.85,0.453,0.454,27186,geometria/zasięg (rdzeń)
+14_20230810,ok,3.0,-57.0,1.9,0.784,0.97,0.628,0.806,90372,radiometria (bez nasycenia); stygnięcie
+20_20240116,ok,42.0,-6.0,1.41,0.734,0.919,0.688,0.859,160896,radiometria (bez nasycenia); stygnięcie
+21_20240118,ok,9.0,-42.0,1.43,0.593,0.866,0.524,0.623,160822,radiometria (bez nasycenia); stygnięcie
+23_20240210,ok,-25.5,-19.5,1.07,0.66,0.769,0.076,0.075,96370,tylko Landsat (radiometria B7 bez nasycenia)
+24_20240211,ok,34.5,-36.0,1.66,0.776,0.969,0.715,0.907,96248,radiometria (bez nasycenia); stygnięcie
+28_20240321,ok,-2164.5,-1591.5,89.55,-0.003,0.806,0.011,0.101,69696,jakościowo
+29_20240405,ok,28.5,7.5,0.98,0.941,0.952,0.749,0.804,10403,geometria/zasięg
+30_20240406,ok,63.0,13.5,2.15,0.855,0.911,0.641,0.76,10098,geometria/zasięg
+31_20240828,ok,-3.0,-70.5,2.35,0.637,0.781,0.381,0.523,32813,geometria/zasięg; najlepsza para aktywna
+32_20241123,ok,31.5,-21.0,1.26,0.807,0.872,0.488,0.501,56917,geometria/zasięg
+33_20250401,ok,-45.0,-6.0,1.51,0.435,0.56,0.098,0.079,57288,jakościowo
+37_20250722,ok,-16.5,-33.0,1.23,0.928,0.934,0.698,0.693,17689,geometria/zasięg
