@@ -4,12 +4,13 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import fsspec
 import rasterio
 from affine import Affine
 from rasterio.enums import Resampling
 from rasterio.warp import reproject
 
-from .io_gcs import gcs_env, gcs_url
+from .io_gcs import BUCKET
 
 
 def warp_to_grid(
@@ -29,7 +30,9 @@ def warp_to_grid(
         grid_transform = grid.transform
         out_shape = (grid.height, grid.width)
 
-    with rasterio.Env(**gcs_env()), rasterio.open(gcs_url(src_path)) as src:
+    if not src_path.startswith("gs://"):
+        src_path = f"gs://{BUCKET}/{src_path.lstrip('/')}"
+    with fsspec.open(src_path, "rb") as stream, rasterio.open(stream) as src:
         translated = Affine(
             src.transform.a,
             src.transform.b,
@@ -38,9 +41,10 @@ def warp_to_grid(
             src.transform.e,
             src.transform.f + dy_m,
         )
-        data = np.empty(out_shape, dtype=src.dtypes[0])
+        source_data = src.read(1)
+        data = np.zeros(out_shape, dtype=src.dtypes[0])
         reproject(
-            source=rasterio.band(src, 1),
+            source=source_data,
             destination=data,
             src_transform=translated,
             src_crs=src.crs,
@@ -48,7 +52,8 @@ def warp_to_grid(
             dst_crs=grid_crs,
             resampling=Resampling.nearest if is_qa else Resampling.bilinear,
             src_nodata=src.nodata,
-            dst_nodata=0,
+            dst_nodata=None if is_qa else 0,
+            init_dest_nodata=not is_qa,
         )
 
     profile = grid_profile.copy()
@@ -59,7 +64,11 @@ def warp_to_grid(
         compress="DEFLATE",
         height=out_shape[0],
         width=out_shape[1],
+        nodata=None if is_qa else 0,
     )
+    if not profile.get("tiled", False):
+        profile.pop("blockxsize", None)
+        profile.pop("blockysize", None)
     if dst_path is not None:
         dst_path = Path(dst_path)
         dst_path.parent.mkdir(parents=True, exist_ok=True)

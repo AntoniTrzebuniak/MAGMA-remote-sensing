@@ -5,23 +5,29 @@ import argparse
 import csv
 import logging
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 
 import numpy as np
 import pandas as pd
 import rasterio
+from scipy.ndimage import gaussian_filter
 from google.cloud import storage
+from pyproj import Transformer
 from rasterio.enums import Resampling
 from rasterio.warp import reproject
 
 from .grid import GRID_PATH, build_grid, select_reference_scenes
-from .io_gcs import BUCKET, PROJECT, find_band, find_nir, gcs_env, gcs_url, list_objects
+from .io_gcs import BUCKET, PROJECT, find_band, find_nir, list_objects, open_raster
 # ZMIANA: dopasowanie i maska lawy z register_landsat - jedna, przetestowana implementacja dla obu sensorów
 # (subpiksel, poprawny znak osi Y, sensowna reliability). Usunięta stąd lokalna funkcja phase_band.
 from .register_landsat import MIN_RELIABILITY, phase_shift, static_mask
 from .warp import warp_to_grid
 
 LOGGER = logging.getLogger(__name__)
+CSV_WRITE_LOCK = Lock()
 COREG_DIR = Path(__file__).resolve().parent
 INVENTORY = COREG_DIR.parent / "Reykjanes_data_inventory"
 PREFIX = "satellites"
@@ -32,8 +38,17 @@ SHIFT_COLUMNS = [
 ]
 # ZMIANA: środek pasma Landsat SR_B5 (0,85-0,88 µm) to ok. 865 nm, a nie 850 nm.
 NIR_NM = 865
-SWIR_NM = 2200
+SWIR_TARGETS = ((1600, "b6"), (2200, "b7"))
 MIN_PIXELS = 1000
+METADATA_SUMMARY = COREG_DIR / "enmap_metadata_summary.csv"
+LIGHT_CONTROLS = {
+    "Svartsengi": (-22.4270, 63.8801),
+    "Blue Lagoon": (-22.4490, 63.8804),
+    "Grindavik": (-22.4338, 63.8424),
+    "Vogar": (-22.3833, 63.9813),
+}
+LIGHT_SEARCH_RADIUS_M = 500.0
+LIGHTS_NM = 700
 
 
 def read_xml(path: str) -> bytes:
@@ -45,10 +60,12 @@ def read_xml(path: str) -> bytes:
     return Path(path).read_bytes()
 
 
+@lru_cache(maxsize=256)
 def metadata_xml(scene: str) -> str:
-    # ZMIANA: szukamy dokładnie pliku METADATA.XML. find_metadata brał pierwszy lepszy .xml w folderze.
-    for obj in list_objects(scene):
-        if obj.upper().endswith("METADATA.XML"):
+    prefix = scene.rstrip("/") + "/"
+    level = scene.split("/enmap/", 1)[1].split("/", 1)[0]
+    for obj in _enmap_objects(level):
+        if obj.startswith(prefix) and obj.upper().endswith("METADATA.XML"):
             return obj
     raise FileNotFoundError(f"Brak METADATA.XML w {scene}")
 
@@ -68,6 +85,7 @@ def parse_enmap_metadata(scene_or_xml: str) -> dict[str, str]:
     return fields
 
 
+@lru_cache(maxsize=256)
 def band_wavelengths(scene: str) -> np.ndarray:
     # ZMIANA: długości fal pasm z METADATA.XML (wavelengthCenterOfBand), zamiast założenia, że 224 pasma
     # leżą liniowo od 420 do 2450 nm. VNIR i SWIR mają różny krok i zachodzą na siebie, więc wzór liniowy
@@ -86,18 +104,22 @@ def band_wavelengths(scene: str) -> np.ndarray:
 
 
 def append_shift(row: dict) -> None:
-    SHIFTS_CSV.parent.mkdir(parents=True, exist_ok=True)
-    exists = SHIFTS_CSV.exists()
-    with SHIFTS_CSV.open("a", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=SHIFT_COLUMNS)
-        if not exists:
-            writer.writeheader()
-        writer.writerow({column: row.get(column, "") for column in SHIFT_COLUMNS})
+    with CSV_WRITE_LOCK:
+        SHIFTS_CSV.parent.mkdir(parents=True, exist_ok=True)
+        exists = SHIFTS_CSV.exists()
+        with SHIFTS_CSV.open("a", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=SHIFT_COLUMNS)
+            if not exists:
+                writer.writeheader()
+            writer.writerow({column: row.get(column, "") for column in SHIFT_COLUMNS})
 
 
+@lru_cache(maxsize=256)
 def enmap_spectral_url(scene: str) -> str:
-    for obj in list_objects(scene):
-        if "SPECTRAL_IMAGE" in obj.upper():
+    prefix = scene.rstrip("/") + "/"
+    level = scene.split("/enmap/", 1)[1].split("/", 1)[0]
+    for obj in _enmap_objects(level):
+        if obj.startswith(prefix) and "SPECTRAL_IMAGE" in obj.upper():
             return obj
     raise FileNotFoundError(f"No EnMAP SPECTRAL_IMAGE in {scene}")
 
@@ -105,8 +127,7 @@ def enmap_spectral_url(scene: str) -> str:
 def read_enmap_band(scene: str, wavelength_nm: float, grid_path: Path) -> np.ndarray:
     # ZMIANA: numer pasma = najbliższa prawdziwa długość fali z METADATA (patrz band_wavelengths).
     band = int(np.argmin(np.abs(band_wavelengths(scene) - wavelength_nm))) + 1
-    with rasterio.Env(**gcs_env()), rasterio.open(gcs_url(enmap_spectral_url(scene))) as src, \
-            rasterio.open(grid_path) as grid:
+    with open_raster(enmap_spectral_url(scene)) as src, rasterio.open(grid_path) as grid:
         out = np.zeros((grid.height, grid.width), dtype="float32")
         reproject(
             source=src.read(band).astype("float32"),
@@ -158,7 +179,17 @@ def register_day_scene(scene: str, reference_nir: np.ndarray, reference_mask: np
 
 
 def list_enmap_scenes(level: str = "L1C") -> list[str]:
-    objects = list_objects(f"{PREFIX}/roi/enmap/{level}/")
+    return _list_enmap_scenes(level)
+
+
+@lru_cache(maxsize=2)
+def _enmap_objects(level: str) -> list[str]:
+    return list_objects(f"{PREFIX}/roi/enmap/{level}/")
+
+
+@lru_cache(maxsize=2)
+def _list_enmap_scenes(level: str) -> list[str]:
+    objects = _enmap_objects(level)
     return sorted({obj.rsplit("/", 1)[0] for obj in objects})
 
 
@@ -170,6 +201,53 @@ def night_products() -> set[str]:
     return set(night["product_id"])
 
 
+def day_products() -> set[str]:
+    manifest = pd.read_csv(INVENTORY / "manifest" / "download_manifest.csv")
+    day = manifest[(manifest["sensor"] == "EnMAP") & (manifest["day_night"] == "day")]
+    return set(day["product_id"])
+
+
+def summarize_night_metadata() -> Path:
+    """Write all geometry-related XML fields for night L1C products to a normalized CSV."""
+    scenes = list_enmap_scenes("L1C")
+    products = sorted(night_products())
+
+    def summarize_product(product_id: str) -> list[dict[str, str]]:
+        scene = next(
+            (candidate for candidate in scenes if candidate.rsplit("/", 1)[-1] == product_id),
+            None,
+        )
+        if scene is None:
+            return [{"product_id": product_id, "scene_id": "", "field": "", "value": "",
+                     "error": "no L1C scene found"}]
+        try:
+            fields = parse_enmap_metadata(metadata_xml(scene))
+            if fields:
+                return [
+                    {"product_id": product_id, "scene_id": scene.rsplit("/", 1)[-1],
+                     "field": key, "value": value, "error": ""}
+                    for key, value in fields.items()
+                ]
+            return [{"product_id": product_id, "scene_id": scene.rsplit("/", 1)[-1],
+                     "field": "", "value": "", "error": "no geometry metadata fields found"}]
+        except Exception as exc:
+            return [{"product_id": product_id, "scene_id": scene.rsplit("/", 1)[-1],
+                     "field": "", "value": "", "error": str(exc)}]
+
+    rows = []
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        futures = {executor.submit(summarize_product, product): product for product in products}
+        for index, future in enumerate(as_completed(futures), start=1):
+            rows.extend(future.result())
+            if index == 1 or index % 25 == 0 or index == len(products):
+                LOGGER.info("EnMAP XML summary %d/%d", index, len(products))
+    METADATA_SUMMARY.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(
+        rows, columns=["product_id", "scene_id", "field", "value", "error"]
+    ).sort_values(["product_id", "field"]).to_csv(METADATA_SUMMARY, index=False)
+    return METADATA_SUMMARY
+
+
 def landsat_shift(product_id: str) -> tuple[float, float] | None:
     # ZMIANA: korekta sparowanego Landsata z shifts.csv (tylko status "ok").
     if not SHIFTS_CSV.exists():
@@ -177,6 +255,13 @@ def landsat_shift(product_id: str) -> tuple[float, float] | None:
     frame = pd.read_csv(SHIFTS_CSV)
     hit = frame[(frame["product_id"] == product_id) & (frame["status"] == "ok")]
     return None if hit.empty else (float(hit.iloc[-1]["dx_m"]), float(hit.iloc[-1]["dy_m"]))
+
+
+@lru_cache(maxsize=1)
+def night_landsat_scenes() -> list[str]:
+    return sorted(
+        {obj.rsplit("/", 1)[0] for obj in list_objects(f"{PREFIX}/roi/landsat/night/")}
+    )
 
 
 def find_pair_scenes(limit: int | None = None) -> pd.DataFrame:
@@ -190,37 +275,150 @@ def find_pair_scenes(limit: int | None = None) -> pd.DataFrame:
     return frame
 
 
-def register_night_pair(row: pd.Series, grid_path: Path = GRID_PATH) -> dict:
-    """Match an EnMAP night product to the co-registered paired Landsat using SWIR hot features."""
+def resolve_l1c_pair_scene(row: pd.Series, scenes: list[str] | None = None) -> str | None:
+    """Resolve a paired L2A product to its same-pass L1C counterpart when available."""
+    scenes = scenes if scenes is not None else list_enmap_scenes("L1C")
     product_id = str(row["product_id"])
-    method = f"phase_cross_correlation SWIR {SWIR_NM} nm vs Landsat B7 (po korekcie)"
-    enmap_scenes = [scene for scene in list_enmap_scenes("L1C") if product_id in scene]
-    if not enmap_scenes:
-        enmap_scenes = [scene for scene in list_enmap_scenes("L2A") if product_id in scene]
-    if not enmap_scenes:
-        return result(product_id, "EnMAP-night", method, "nie znaleziono sceny EnMAP w buckecie")
+    l1c_product_id = product_id.replace("_L2A-", "_L1C-", 1)
+    exact = next(
+        (scene for scene in scenes if scene.rsplit("/", 1)[-1] == l1c_product_id),
+        None,
+    )
+    if exact:
+        return exact
+    pass_id = str(row.get("pass_id", "")).replace("EnMAP_", "")
+    matches = [scene for scene in scenes if pass_id and pass_id in scene]
+    return matches[0] if matches else None
+
+
+def register_night_pair(
+    row: pd.Series,
+    grid_path: Path = GRID_PATH,
+    corrected_shift: tuple[float, float] | None = None,
+) -> list[dict]:
+    """Match both EnMAP SWIR bands to their co-registered Landsat counterparts."""
+    pair_product_id = str(row["product_id"])
+    enmap_scene = resolve_l1c_pair_scene(row)
+    product_id = (
+        enmap_scene.rsplit("/", 1)[-1] if enmap_scene else pair_product_id
+    )
+    if enmap_scene is None:
+        return [
+            result(product_id, "EnMAP-night", f"SWIR {wavelength} nm vs Landsat {band.upper()}",
+                   "nie znaleziono sceny L1C EnMAP w buckecie")
+            for wavelength, band in SWIR_TARGETS
+        ]
 
     landsat_id = str(row["night_id"])
-    landsat_scenes = sorted({obj.rsplit("/", 1)[0] for obj in list_objects(f"{PREFIX}/roi/landsat/night/")
-                             if landsat_id in obj})
+    landsat_scenes = [
+        scene for scene in night_landsat_scenes()
+        if scene.rsplit("/", 1)[-1] == landsat_id
+    ]
     if not landsat_scenes:
-        return result(product_id, "EnMAP-night", method, "nie znaleziono sparowanego nocnego Landsata")
+        return [
+            result(product_id, "EnMAP-night", f"SWIR {wavelength} nm vs Landsat {band.upper()}",
+                   "nie znaleziono sparowanego nocnego Landsata")
+            for wavelength, band in SWIR_TARGETS
+        ]
     # ZMIANA: EnMAP dopasowujemy do Landsata JUŻ SKORYGOWANEGO. Nocny Landsat (L1GT) sam ma błąd położenia,
     # więc dopasowanie do surowego B7 przeniosłoby ten błąd na EnMAP. Bez udanej rejestracji Landsata - stop.
-    shift = landsat_shift(landsat_id)
+    shift = corrected_shift if corrected_shift is not None else landsat_shift(landsat_id)
     if shift is None:
-        return result(product_id, "EnMAP-night", method,
-                      "brak udanej rejestracji sparowanego Landsata (najpierw register_landsat)")
+        return [
+            result(product_id, "EnMAP-night", f"SWIR {wavelength} nm vs Landsat {band.upper()}",
+                   "brak udanej rejestracji sparowanego Landsata")
+            for wavelength, band in SWIR_TARGETS
+        ]
     try:
-        # ZMIANA: B7 przesunięty o korektę Landsata (wcześniej 0, 0).
-        landsat_swir, _ = warp_to_grid(find_band(landsat_scenes[0], ("b7",)), shift[0], shift[1], grid_path)
-        enmap_swir = read_enmap_band(enmap_scenes[0], SWIR_NM, grid_path)
-        # ZMIANA: bez maski lawy - w nocy to właśnie gorąca lawa jest jedynym wspólnym elementem obu obrazów.
-        ref_mask = (landsat_swir != 0) & np.isfinite(landsat_swir)
-        mov_mask = (enmap_swir != 0) & np.isfinite(enmap_swir)
-        return match(product_id, "EnMAP-night", method, landsat_swir, enmap_swir, ref_mask, mov_mask)
+        rows = []
+        for wavelength, landsat_band in SWIR_TARGETS:
+            method = f"phase_cross_correlation EnMAP {wavelength} nm vs Landsat {landsat_band.upper()} (po korekcie)"
+            n_common = 0
+            try:
+                landsat_swir, _ = warp_to_grid(
+                    find_band(landsat_scenes[0], (landsat_band,)), shift[0], shift[1], grid_path
+                )
+                enmap_swir = read_enmap_band(enmap_scene, wavelength, grid_path)
+                ref_mask = (landsat_swir != 0) & np.isfinite(landsat_swir)
+                mov_mask = (enmap_swir != 0) & np.isfinite(enmap_swir)
+                n_common = int((ref_mask & mov_mask).sum())
+                rows.append(
+                    match(product_id, "EnMAP-night", method, landsat_swir, enmap_swir,
+                          ref_mask, mov_mask)
+                )
+            except Exception as exc:
+                rows.append(
+                    result(product_id, "EnMAP-night", method,
+                           f"brak zbieżności SWIR: {exc}", n_pikseli=n_common)
+                )
+        return rows
     except Exception as exc:
-        return result(product_id, "EnMAP-night", method, f"brak zbieżności SWIR: {exc}")
+        return [
+            result(product_id, "EnMAP-night", f"SWIR {wavelength} nm vs Landsat {band.upper()}",
+                   f"brak zbieżności SWIR: {exc}")
+            for wavelength, band in SWIR_TARGETS
+        ]
+
+
+def register_night_lights(scene: str, grid_path: Path = GRID_PATH) -> dict:
+    """Estimate a shift from bright VNIR pixels near fixed, approximate site coordinates."""
+    product_id = scene.rsplit("/", 1)[-1]
+    method = f"VNIR {LIGHTS_NM} nm fixed-light controls"
+    try:
+        image = read_enmap_band(scene, LIGHTS_NM, grid_path)
+        offsets = []
+        strengths = []
+        valid_pixel_count = 0
+        detected_controls = []
+        radius = max(1, int(round(LIGHT_SEARCH_RADIUS_M / 30.0)))
+        with rasterio.open(grid_path) as grid:
+            transformer = Transformer.from_crs("EPSG:4326", grid.crs, always_xy=True)
+            x_coords, y_coords = transformer.transform(
+                [coord[0] for coord in LIGHT_CONTROLS.values()],
+                [coord[1] for coord in LIGHT_CONTROLS.values()],
+            )
+            transform = grid.transform
+            smoothed = gaussian_filter(np.nan_to_num(image), sigma=1.0)
+            for (name, _), x, y in zip(LIGHT_CONTROLS.items(), x_coords, y_coords):
+                col = int(np.floor((x - transform.c) / transform.a))
+                row = int(np.floor((y - transform.f) / transform.e))
+                if not (0 <= row < grid.height and 0 <= col < grid.width):
+                    continue
+                row0, row1 = max(0, row - radius), min(grid.height, row + radius + 1)
+                col0, col1 = max(0, col - radius), min(grid.width, col + radius + 1)
+                patch = smoothed[row0:row1, col0:col1]
+                valid = np.isfinite(image[row0:row1, col0:col1]) & (image[row0:row1, col0:col1] != 0)
+                if int(valid.sum()) < 9:
+                    continue
+                valid_pixel_count += int(valid.sum())
+                masked = np.where(valid, patch, -np.inf)
+                peak_row, peak_col = np.unravel_index(int(np.argmax(masked)), masked.shape)
+                peak_value = float(masked[peak_row, peak_col])
+                observed_x = transform.c + (col0 + peak_col + 0.5) * transform.a
+                observed_y = transform.f + (row0 + peak_row + 0.5) * transform.e
+                offsets.append((float(x - observed_x), float(y - observed_y)))
+                strengths.append(peak_value - float(np.median(patch[valid])))
+                detected_controls.append(name)
+        if len(offsets) < 3:
+            return result(product_id, "EnMAP-night", method,
+                          f"za mało wykrytych świateł ({len(offsets)}/4); brak wiarygodnego przesunięcia",
+                          n_pikseli=valid_pixel_count)
+        offset_array = np.asarray(offsets, dtype="float64")
+        dx_m, dy_m = np.median(offset_array, axis=0)
+        spread_px = float(
+            np.median(np.hypot(*(offset_array - np.median(offset_array, axis=0)).T)) / 30.0
+        )
+        reliability = max(0.0, 1.0 - spread_px / 2.0)
+        ok = spread_px < 1.0 and reliability >= MIN_RELIABILITY
+        details = f"{len(offsets)}/4 controls; spread={spread_px:.2f} px"
+        if strengths:
+            details += f"; median local contrast={float(np.median(strengths)):.4g}"
+        details += "; controls=" + ", ".join(detected_controls)
+        return result(product_id, "EnMAP-night", method, details,
+                      dx_m=float(dx_m), dy_m=float(dy_m), reliability=reliability,
+                      n_pikseli=valid_pixel_count, status="ok" if ok else "porażka")
+    except Exception as exc:
+        return result(product_id, "EnMAP-night", method, f"brak zbieżności VNIR: {exc}")
 
 
 def main() -> None:
@@ -228,16 +426,72 @@ def main() -> None:
     parser.add_argument("--limit", type=int)
     parser.add_argument("--day", action="store_true", help="Register daytime EnMAP scenes")
     parser.add_argument("--night-pairs", action="store_true", help="Register paired night EnMAP scenes")
+    parser.add_argument("--metadata-summary", action="store_true", help="Summarize geometry fields from night L1C XML")
+    parser.add_argument("--workers", type=int, default=4, help="Concurrent EnMAP scene workers")
     # ZMIANA: możliwość podania tej samej referencji co w register_landsat.
     parser.add_argument("--reference", help="gs:// Landsat L2 day scene (domyślnie select_reference_scenes)")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    logging.getLogger("gcsfs").setLevel(logging.WARNING)
+    logging.getLogger("fsspec").setLevel(logging.WARNING)
+    if args.workers < 1:
+        parser.error("--workers must be at least 1")
 
     if not GRID_PATH.exists():
         build_grid(args.reference)
+    if args.metadata_summary:
+        LOGGER.info("Wrote EnMAP metadata summary: %s", summarize_night_metadata())
     if args.night_pairs:
-        for _, row in find_pair_scenes(args.limit).iterrows():
-            register_night_pair(row)
+        candidates = find_pair_scenes()
+        if SHIFTS_CSV.exists():
+            shift_frame = pd.read_csv(SHIFTS_CSV)
+            successful_landsat = shift_frame[
+                (shift_frame["sensor"] == "Landsat-night") & (shift_frame["status"] == "ok")
+            ]
+            landsat_shifts = {
+                str(row.product_id): (float(row.dx_m), float(row.dy_m))
+                for row in successful_landsat.itertuples()
+            }
+        else:
+            landsat_shifts = {}
+        candidates = candidates[candidates["night_id"].isin(landsat_shifts)]
+        if args.limit:
+            candidates = candidates.head(args.limit)
+        LOGGER.info("EnMAP night pairs with successful Landsat registration: %d", len(candidates))
+        with ThreadPoolExecutor(max_workers=args.workers) as executor:
+            futures = {
+                executor.submit(
+                    register_night_pair,
+                    row,
+                    GRID_PATH,
+                    landsat_shifts[str(row["night_id"])],
+                ): row
+                for _, row in candidates.iterrows()
+            }
+            for index, future in enumerate(as_completed(futures), start=1):
+                row = futures[future]
+                future.result()
+                if index == 1 or index % 10 == 0 or index == len(candidates):
+                    LOGGER.info("EnMAP night registration %d/%d", index, len(candidates))
+        l1c_scenes = list_enmap_scenes("L1C")
+        paired_products = {
+            resolved.rsplit("/", 1)[-1]
+            for _, row in candidates.iterrows()
+            if (resolved := resolve_l1c_pair_scene(row, l1c_scenes)) is not None
+        }
+        night_scenes = [
+            scene for scene in l1c_scenes
+            if scene.rsplit("/", 1)[-1] in paired_products
+        ]
+        if args.limit:
+            night_scenes = night_scenes[:args.limit]
+        LOGGER.info("EnMAP VNIR fixed-light checks: %d scenes", len(night_scenes))
+        with ThreadPoolExecutor(max_workers=args.workers) as executor:
+            futures = {executor.submit(register_night_lights, scene): scene for scene in night_scenes}
+            for index, future in enumerate(as_completed(futures), start=1):
+                future.result()
+                if index == 1 or index % 25 == 0 or index == len(night_scenes):
+                    LOGGER.info("EnMAP VNIR progress %d/%d", index, len(night_scenes))
 
     if args.day:
         # ZMIANA: referencja = ta sama, najlepsza dzienna scena co w register_landsat (wcześniej pierwsza
@@ -246,12 +500,21 @@ def main() -> None:
         nir, _ = warp_to_grid(find_nir(reference), 0.0, 0.0, GRID_PATH)
         ref_mask = (nir != 0) & np.isfinite(nir) & ~static_mask(str(GRID_PATH))
         night = night_products()
+        products = day_products()
         enmap_scenes = [scene for scene in list_enmap_scenes("L1C") + list_enmap_scenes("L2A")
-                        if scene.rsplit("/", 1)[-1] not in night]
+                        if scene.rsplit("/", 1)[-1] in products and
+                        scene.rsplit("/", 1)[-1] not in night]
         if args.limit:
             enmap_scenes = enmap_scenes[: args.limit]
-        for scene in enmap_scenes:
-            register_day_scene(scene, nir, ref_mask)
+        with ThreadPoolExecutor(max_workers=args.workers) as executor:
+            futures = {
+                executor.submit(register_day_scene, scene, nir, ref_mask): scene
+                for scene in enmap_scenes
+            }
+            for index, future in enumerate(as_completed(futures), start=1):
+                future.result()
+                if index == 1 or index % 25 == 0 or index == len(enmap_scenes):
+                    LOGGER.info("EnMAP day registration %d/%d", index, len(enmap_scenes))
 
 
 if __name__ == "__main__":

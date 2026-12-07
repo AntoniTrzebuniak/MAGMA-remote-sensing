@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Iterator, Sequence
 
 import google.auth
+import fsspec
 import rasterio
 from google.auth.transport.requests import Request
 from google.cloud import storage
@@ -40,10 +41,11 @@ def gcs_url(path: str) -> str:
 
 @contextmanager
 def open_raster(path: str) -> Iterator[DatasetReader]:
-    """Open a gs:// object directly with the proven ADC + rasterio pattern."""
-    env = gcs_env()
-    with rasterio.Env(**env):
-        with rasterio.open(gcs_url(path)) as src:
+    """Open a GCS raster via fsspec range reads, which is reliable on Windows."""
+    if not path.startswith("gs://"):
+        path = f"gs://{BUCKET}/{path.lstrip('/')}"
+    with fsspec.open(path, "rb") as stream:
+        with rasterio.open(stream) as src:
             yield src
 
 
