@@ -68,46 +68,54 @@ def build_grid(reference_scene: str | None = None, output: str | Path = GRID_PAT
     return output, profile
 
 
-def select_reference_scenes(limit: int = 2) -> list[str]:
-    """Prefer winter day scenes and rank them by estimated QA fill/cloud burden."""
+def rank_reference_scenes() -> list[tuple[str, float]]:
+    """Rank all winter Landsat L2 day scenes by their sampled QA bad-pixel fraction."""
     scenes = list_scenes("day", "landsat")
-    ranked = []
+    candidates = []
     for scene in scenes:
         name = scene.rsplit("/", 1)[-1]
         match = re.search(r"_(20\d{2})(\d{2})\d{2}_", name)
         if not match:
             continue
-        year = int(match.group(1))
         month_no = int(match.group(2))
-        winter = month_no in (11, 12, 1, 2, 3)
-        ranked.append((not winter, 1.0, name, scene))
-
-    ranked.sort(key=lambda x: (x[0], x[1], x[2]))
-    candidates = ranked[: max(limit * 5, 5)]
+        if month_no in (11, 12, 1, 2, 3):
+            candidates.append((name, scene))
     measured = []
-    for _, _, name, scene in candidates:
+    bad_bits = sum(1 << bit for bit in range(6))
+    for name, scene in candidates:
         try:
             qa = find_qa(scene)
             with open_raster(qa) as src:
                 data = src.read(1, out_shape=(1, max(1, src.height // 8), max(1, src.width // 8)))
-            cloud = ((data & ((1 << 3) | (1 << 4) | (1 << 5))) != 0).mean()
-        except Exception:
-            cloud = 1.0
+            cloud = float(((data & bad_bits) != 0).mean())
+        except (OSError, rasterio.errors.RasterioError, FileNotFoundError) as exc:
+            LOGGER.warning("Skipping reference candidate %s: %s", name, exc)
+            continue
         measured.append((cloud, name, scene))
     measured.sort(key=lambda x: (x[0], x[1]))
-    selected = [row[2] for row in measured[:limit]]
-    if not selected:
+    if not measured:
         raise RuntimeError("No daily Landsat L2 scenes found")
-    return selected
+    return [(scene, cloud) for cloud, _, scene in measured]
+
+
+def select_reference_scenes(limit: int = 2) -> list[str]:
+    """Return the clearest winter Landsat L2 scenes, ordered by QA cloud burden."""
+    return [scene for scene, _ in rank_reference_scenes()[:limit]]
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build the shared 30 m Reykjanes grid")
     parser.add_argument("--reference", help="gs:// Landsat day scene")
     parser.add_argument("--output", default=str(GRID_PATH))
+    parser.add_argument("--list-references", action="store_true", help="Rank all winter L2 scenes by QA")
+    parser.add_argument("--limit", type=int, default=5, help="Number of ranked scenes to print")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    build_grid(args.reference, args.output)
+    if args.list_references:
+        for scene, cloud in rank_reference_scenes()[:args.limit]:
+            print(f"{cloud:.2%}\t{scene}")
+    if not args.list_references or args.reference:
+        build_grid(args.reference, args.output)
 
 
 if __name__ == "__main__":

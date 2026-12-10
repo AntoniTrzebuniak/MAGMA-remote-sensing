@@ -11,6 +11,7 @@ COREG_DIR = Path(__file__).resolve().parent
 SHIFTS_CSV = COREG_DIR / "shifts.csv"
 PLOTS_DIR = COREG_DIR / "plots"
 REPORT_MD = COREG_DIR / "report.md"
+METADATA_CSV = COREG_DIR / "enmap_metadata_summary.csv"
 
 
 def numeric_stats(frame: pd.DataFrame, column: str) -> dict[str, float]:
@@ -103,35 +104,98 @@ def generate_report(shifts_csv: Path = SHIFTS_CSV) -> Path:
     if not shifts_csv.exists():
         raise FileNotFoundError(f"Missing shifts table: {shifts_csv}")
     frame = pd.read_csv(shifts_csv)
+    successful = frame[frame["status"] == "ok"].copy()
     PLOTS_DIR.mkdir(parents=True, exist_ok=True)
 
-    pil_hist(frame["dx_m"], "Histogram dx_m [m]", PLOTS_DIR / "shift_dx_histogram.png")
-    pil_hist(frame["dy_m"], "Histogram dy_m [m]", PLOTS_DIR / "shift_dy_histogram.png")
-    pil_scatter(frame, PLOTS_DIR / "shift_scatter.png")
+    pil_hist(successful["dx_m"], "Histogram dx_m [m] (status=ok)", PLOTS_DIR / "shift_dx_histogram.png")
+    pil_hist(successful["dy_m"], "Histogram dy_m [m] (status=ok)", PLOTS_DIR / "shift_dy_histogram.png")
+    pil_scatter(successful, PLOTS_DIR / "shift_scatter.png")
     pil_status(frame, PLOTS_DIR / "status_summary.png")
 
-    dx = numeric_stats(frame, "dx_m")
-    dy = numeric_stats(frame, "dy_m")
+    dx = numeric_stats(successful, "dx_m")
+    dy = numeric_stats(successful, "dy_m")
     failed = frame[frame["status"] == "porażka"]
+    night_sensor = frame["sensor"] == "EnMAP-night"
+    method = frame["metoda"].fillna("").astype(str)
+    swir_method = method.str.contains(r"SWIR|1600\s*nm|2200\s*nm", case=False, regex=True)
+    groups = [
+        ("Landsat nocny", frame[frame["sensor"] == "Landsat-night"]),
+        ("EnMAP dzienny", frame[frame["sensor"] == "EnMAP-day"]),
+        ("EnMAP nocny SWIR", frame[night_sensor & swir_method]),
+        ("EnMAP nocny VNIR", frame[
+            night_sensor & method.str.contains("VNIR", case=False)
+        ]),
+    ]
     local_path = COREG_DIR / "local_check.csv"
     local_text = "Brak wykonanych testów lokalnych."
     if local_path.exists():
         local = pd.read_csv(local_path)
         spreads = pd.to_numeric(local["spread_px"], errors="coerce").dropna()
         if not spreads.empty:
+            within_tolerance = int((spreads < 0.5).sum())
             local_text = (
-                f"Wykonano {len(local)} oceny okien w {local['n_windows'].sum()} oknach "
-                f"(mediana rozstępu: {spreads.median():.3f} px, maks.: {spreads.max():.3f} px)."
+                f"Wykonano test dla {len(local)} scen w {pd.to_numeric(local['n_windows'], errors='coerce').sum():.0f} oknach "
+                f"(mediana rozstępu: {spreads.median():.3f} px, maks.: {spreads.max():.3f} px; "
+                f"{within_tolerance}/{len(spreads)} scen poniżej 0.5 px)."
             )
+
+    metadata_text = "Brak enmap_metadata_summary.csv."
+    if METADATA_CSV.exists():
+        metadata = pd.read_csv(METADATA_CSV)
+        metadata_products = int(metadata["product_id"].nunique())
+        errors = metadata["error"].astype("string").fillna("")
+        fields = metadata["field"].astype("string").fillna("")
+        metadata_errors = int(errors.ne("").sum())
+        field_counts = metadata.loc[fields.ne(""), "field"].value_counts()
+        accuracy_fields = [
+            f"{row.field}={row.value}"
+            for row in metadata[fields.str.contains("accuracy", case=False)]
+            .drop_duplicates(["field", "value"])
+            .itertuples()
+        ]
+        metadata_text = (
+            f"Podsumowano XML dla {metadata_products} nocnych produktów L1C; "
+            f"{metadata_errors} rekordów błędu/braku XML. "
+            f"Pola geometryczne: {', '.join(f'{name} ({count})' for name, count in field_counts.items()) or 'brak'}."
+        )
+        if accuracy_fields:
+            metadata_text += " Przykładowe deklaracje dokładności: " + "; ".join(accuracy_fields[:8]) + "."
 
     lines = [
         "# Raport koregistracji",
         "",
-        "## Przesunięcia",
+        "## Podsumowanie",
         "",
         f"- Liczba scen: **{len(frame)}**",
         f"- Sukcesy: **{int((frame['status'] == 'ok').sum())}**",
         f"- Porażki: **{len(failed)}**",
+        "",
+        "| Zbiór | Liczba | OK | Porażka |",
+        "|---|---:|---:|---:|",
+    ]
+    for label, subset in groups:
+        lines.append(
+            f"| {label} | {len(subset)} | {int((subset['status'] == 'ok').sum())} "
+            f"| {int((subset['status'] == 'porażka').sum())} |"
+        )
+    lines += [
+        "",
+        "## Rozkład przesunięć (wyłącznie status=ok)",
+        "",
+        "| Zbiór | n | mediana dx [m] | średnia dx [m] | std dx [m] | mediana dy [m] | średnia dy [m] | std dy [m] |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for label, subset in groups:
+        valid = subset[subset["status"] == "ok"]
+        group_dx = numeric_stats(valid, "dx_m")
+        group_dy = numeric_stats(valid, "dy_m")
+        lines.append(
+            f"| {label} | {len(valid)} | {group_dx['median']:.3f} | {group_dx['mean']:.3f} "
+            f"| {group_dx['std']:.3f} | {group_dy['median']:.3f} | {group_dy['mean']:.3f} "
+            f"| {group_dy['std']:.3f} |"
+        )
+    lines += [
+        "",
         "",
         "| Oś | mediana [m] | średnia [m] | std [m] | min [m] | max [m] |",
         "|---|---:|---:|---:|---:|---:|",
@@ -148,17 +212,51 @@ def generate_report(shifts_csv: Path = SHIFTS_CSV) -> Path:
     if failed.empty:
         lines.append("Brak zarejestrowanych porażek.")
     else:
-        for reason, count in failed["uwagi"].fillna("brak opisu").value_counts().items():
+        for reason, count in failed["uwagi"].fillna("brak opisu").value_counts().head(20).items():
             lines.append(f"- {reason}: **{count}**")
 
     enmap = frame[frame["sensor"].fillna("").str.startswith("EnMAP")]
+    enmap_day = frame[frame["sensor"] == "EnMAP-day"]
+    enmap_night = frame[frame["sensor"] == "EnMAP-night"]
+    night_failures = enmap_night[enmap_night["status"] == "porażka"]
+    night_reasons = night_failures["uwagi"].fillna("brak opisu").value_counts()
+    night_reason_text = "; ".join(
+        f"{reason} ({count})" for reason, count in night_reasons.items()
+    ) or "brak porażek"
+    lines += [
+        "",
+        "## Metadane geometrii EnMAP",
+        "",
+        metadata_text,
+        "",
+        "## Testy EnMAP",
+        "",
+        f"- Wyniki EnMAP ogółem: **{len(enmap)}**.",
+        "- Metoda nocna SWIR używa osobno pasm EnMAP ~1600 nm/Landsat B6 i ~2200 nm/Landsat B7.",
+        "- Test VNIR używa pikseli jasnych w pobliżu czterech stałych lokalizacji; współrzędne są orientacyjne, "
+        "więc wyniki należy traktować jako kontrolę eksperymentalną, nie geodezyjny ground truth.",
+        "",
+        "| Zbiór | OK | Porażka |",
+        "|---|---:|---:|",
+    ]
+    for label, subset in groups[1:]:
+        lines.append(
+            f"| {label} | {int((subset['status'] == 'ok').sum())} "
+            f"| {int((subset['status'] == 'porażka').sum())} |"
+        )
     lines += [
         "",
         "## Wnioski dla EnMAP",
         "",
-        f"- Liczba wyników EnMAP: **{len(enmap)}**.",
-        "- Geometrię i deklarowaną dokładność należy dopasowywać do pól XML każdej sceny.",
-        "- Wynik nocny powinien być interpretowany osobno dla pasa SWIR i stałych źródeł światła.",
+        f"- Nocny EnMAP: {int((enmap_night['status'] == 'ok').sum())}/{len(enmap_night)} "
+        f"testów zakończyło się statusem ok; brak potwierdzonego przesunięcia. "
+        f"Przyczyny porażek: {night_reason_text}.",
+        f"- Dzienny EnMAP: {int((enmap_day['status'] == 'ok').sum())}/{len(enmap_day)} "
+        "scen uzyskało status ok; odrzucane sceny wymagają osobnej kontroli i nie należy "
+        "stosować dla nich przesunięcia jako zatwierdzonej korekty.",
+        "- Metadane XML zawierają deklaracje geometrii i dokładności, ale same w sobie "
+        "nie potwierdzają zgodności pikselowej; ocenę rejestracji oparto na wynikach testów "
+        "SWIR/VNIR i statusach scen.",
     ]
     REPORT_MD.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return REPORT_MD
