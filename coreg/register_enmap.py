@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 import argparse
@@ -13,13 +12,15 @@ from threading import Lock
 import numpy as np
 import pandas as pd
 import rasterio
-from scipy.ndimage import gaussian_filter
+from scipy.ndimage import binary_dilation, gaussian_filter
+from scipy.ndimage import shift as nd_shift
 from google.cloud import storage
+from skimage.registration import phase_cross_correlation
 from pyproj import Transformer
 from rasterio.enums import Resampling
 from rasterio.warp import reproject
 
-from .grid import GRID_PATH, build_grid, select_reference_scenes
+from .grid import GRID_PATH, PIXEL_SIZE, build_grid, select_reference_scenes
 from .io_gcs import BUCKET, PROJECT, find_band, find_nir, list_objects, open_raster
 # ZMIANA: dopasowanie i maska lawy z register_landsat - jedna, przetestowana implementacja dla obu sensorów
 # (subpiksel, poprawny znak osi Y, sensowna reliability). Usunięta stąd lokalna funkcja phase_band.
@@ -40,6 +41,20 @@ SHIFT_COLUMNS = [
 NIR_NM = 865
 SWIR_TARGETS = ((1600, "b6"), (2200, "b7"))
 MIN_PIXELS = 1000
+# ZMIANA: nocne pary jak w Reykjanes_data_inventory/pair_shift.py - korelacja tylko w oknie wokół gorących
+# pikseli lawy. Na całej siatce nocny SWIR to sam szum i pik korelacji był przypadkowy (np. 368 px).
+# Progi dobrane tak, żeby odtworzyć ręczną ocenę 20 par z out/pair_shifts.csv.
+HOT_REL = 0.05
+HOT_MIN_PIXELS = 20
+HOT_MARGIN_PX = 40
+HOT_UPSAMPLE = 20
+NIGHT_MIN_R = 0.75
+NIGHT_MIN_IOU = 0.3
+NIGHT_MAX_SHIFT_PX = 20
+LANDSAT_USABLE = ("ok", "systematyczna")
+# ZMIANA: kafel uznajemy za zawierający lawę, gdy jego 10. najjaśniejszy piksel w strefie lawy jest
+# co najmniej LAVA_TILE_SNR razy szumu (MAD) ponad tłem. Kafle bez lawy nie wchodzą do mozaiki.
+LAVA_TILE_SNR = 10.0
 METADATA_SUMMARY = COREG_DIR / "enmap_metadata_summary.csv"
 LIGHT_CONTROLS = {
     "Svartsengi": (-22.4270, 63.8801),
@@ -112,6 +127,18 @@ def append_shift(row: dict) -> None:
             if not exists:
                 writer.writeheader()
             writer.writerow({column: row.get(column, "") for column in SHIFT_COLUMNS})
+
+
+def drop_shift_rows(sensor: str) -> None:
+    # ZMIANA: przed ponownym liczeniem usuń stare wiersze tego zbioru z shifts.csv (wcześniej były
+    # dopisywane drugi raz i w raporcie liczyły się podwójnie). Wiersze Landsata zostają.
+    if not SHIFTS_CSV.exists():
+        return
+    with CSV_WRITE_LOCK:
+        frame = pd.read_csv(SHIFTS_CSV)
+        kept = frame[frame["sensor"] != sensor]
+        kept.to_csv(SHIFTS_CSV, index=False)
+    LOGGER.info("Usunięto %d starych wierszy %s z %s", len(frame) - len(kept), sensor, SHIFTS_CSV.name)
 
 
 @lru_cache(maxsize=256)
@@ -253,7 +280,8 @@ def landsat_shift(product_id: str) -> tuple[float, float] | None:
     if not SHIFTS_CSV.exists():
         return None
     frame = pd.read_csv(SHIFTS_CSV)
-    hit = frame[(frame["product_id"] == product_id) & (frame["status"] == "ok")]
+    # ZMIANA: także korekta systematyczna (mediana udanych scen).
+    hit = frame[(frame["product_id"] == product_id) & (frame["status"].isin(LANDSAT_USABLE))]
     return None if hit.empty else (float(hit.iloc[-1]["dx_m"]), float(hit.iloc[-1]["dy_m"]))
 
 
@@ -289,6 +317,95 @@ def resolve_l1c_pair_scene(row: pd.Series, scenes: list[str] | None = None) -> s
     pass_id = str(row.get("pass_id", "")).replace("EnMAP_", "")
     matches = [scene for scene in scenes if pass_id and pass_id in scene]
     return matches[0] if matches else None
+
+
+def pass_l1c_scenes(row: pd.Series, scenes: list[str] | None = None) -> list[str]:
+    # ZMIANA: wszystkie kafle L1C tego samego przelotu (np. _002 i _003). Lawa może leżeć na innym kaflu
+    # niż ten wskazany w pairs_hsi_landsat.csv - tak było w parze 30 (DT0000068890).
+    scenes = scenes if scenes is not None else list_enmap_scenes("L1C")
+    pass_id = str(row.get("pass_id", "")).replace("EnMAP_", "")
+    return sorted(scene for scene in scenes if pass_id and pass_id in scene.rsplit("/", 1)[-1])
+
+
+def lava_snr(band: np.ndarray, lava: np.ndarray) -> float:
+    # ZMIANA: (10. najjaśniejszy - mediana) / szum w strefie lawy. Sam szum daje ok. 4-5, aktywna lawa setki.
+    values = band[lava & (band != 0) & np.isfinite(band)]
+    if values.size < 100:
+        return 0.0
+    background = float(np.median(values))
+    noise = 1.4826 * float(np.median(np.abs(values - background))) or 1e-9
+    return (float(np.sort(values)[-10]) - background) / noise
+
+
+def read_enmap_pass_band(
+    tiles: list[str], wavelength_nm: float, grid_path: Path
+) -> tuple[np.ndarray, list[str]]:
+    # ZMIANA: mozaika tylko z kafli, na których widać lawę. W parze 14 kafel bez lawy (_002) wnosił do okna
+    # pas podniesionego szumu i korelacja spadała z ok. 0,9 do 0,54 mimo poprawnego przesunięcia.
+    bands = [read_enmap_band(tile, wavelength_nm, grid_path) for tile in tiles]
+    lava = static_mask(str(grid_path))
+    snr = [lava_snr(band, lava) for band in bands]
+    keep = [i for i, value in enumerate(snr) if value >= LAVA_TILE_SNR] or [int(np.argmax(snr))]
+    mosaic = bands[keep[0]].copy()
+    for i in keep[1:]:
+        mosaic = np.where(mosaic != 0, mosaic, bands[i])
+    return mosaic, [tiles[i] for i in keep]
+
+
+def hot_pixels(image: np.ndarray, zone: np.ndarray) -> np.ndarray:
+    # ZMIANA: gorące piksele = powyżej tła o HOT_REL zakresu (tło = mediana strefy, szczyt = 10. najjaśniejszy).
+    values = image[zone & np.isfinite(image) & (image != 0)]
+    if values.size < 100:
+        return np.zeros_like(zone)
+    background = float(np.median(values))
+    top = float(np.sort(values)[-10])
+    return zone & (image > background + HOT_REL * (top - background))
+
+
+def unit_scale(image: np.ndarray, hot: np.ndarray) -> np.ndarray:
+    # ZMIANA: 0 = tło, 1 = 99. percentyl gorących pikseli, żeby oba sensory miały tę samą skalę.
+    background = float(np.median(image))
+    top = float(np.percentile(image[hot], 99)) - background if hot.any() else 1.0
+    return np.clip((image - background) / (top if top > 0 else 1.0), 0, 1)
+
+
+def overlap(a: np.ndarray, b: np.ndarray) -> float:
+    union = int((a | b).sum())
+    return float((a & b).sum() / union) if union else 0.0
+
+
+def hot_window_shift(reference: np.ndarray, moving: np.ndarray, zone: np.ndarray) -> dict:
+    # ZMIANA: przesunięcie EnMAP -> Landsat z okna wokół lawy; reliability = korelacja po przesunięciu.
+    ref_hot, mov_hot = hot_pixels(reference, zone), hot_pixels(moving, zone)
+    if ref_hot.sum() < HOT_MIN_PIXELS or mov_hot.sum() < HOT_MIN_PIXELS:
+        return dict(uwagi=f"za mało gorących pikseli ({int(ref_hot.sum())}/{int(mov_hot.sum())})")
+    rows, cols = np.nonzero(binary_dilation(ref_hot | mov_hot, iterations=HOT_MARGIN_PX))
+    win = slice(rows.min(), rows.max() + 1), slice(cols.min(), cols.max() + 1)
+    ref, mov = unit_scale(reference[win], ref_hot[win]), unit_scale(moving[win], mov_hot[win])
+    shift, _, _ = phase_cross_correlation(ref, mov, upsample_factor=HOT_UPSAMPLE, normalization=None)
+    moved = nd_shift(mov, shift, order=1, cval=0)
+    moved_hot = nd_shift(mov_hot[win].astype(float), shift, order=1) > 0.5
+    # ZMIANA: korelacja tylko tam, gdzie oba obrazy mają dane (bez pustych obszarów poza kaflem).
+    moved_valid = nd_shift((moving[win] != 0).astype(float), shift, order=0) > 0.5
+    common = (reference[win] != 0) & moved_valid
+    r_after = float(np.corrcoef(ref[common], moved[common])[0, 1]) if common.sum() > 100 else 0.0
+    iou_before, iou_after = overlap(ref_hot[win], mov_hot[win]), overlap(ref_hot[win], moved_hot)
+    shift_px = float(np.hypot(*shift))
+    problems = []
+    if r_after < NIGHT_MIN_R:
+        problems.append(f"korelacja {r_after:.2f}")
+    if iou_after < NIGHT_MIN_IOU or iou_after < iou_before - 0.02:
+        problems.append(f"IoU {iou_before:.2f}->{iou_after:.2f}")
+    if shift_px > NIGHT_MAX_SHIFT_PX:
+        problems.append(f"przesunięcie {shift_px:.1f} px")
+    return dict(
+        dx_m=float(shift[1]) * PIXEL_SIZE,
+        dy_m=-float(shift[0]) * PIXEL_SIZE,
+        reliability=r_after,
+        n_pikseli=int(ref.size),
+        status="porażka" if problems else "ok",
+        uwagi="; ".join(problems) if problems else f"IoU {iou_before:.2f}->{iou_after:.2f}, {shift_px:.2f} px",
+    )
 
 
 def register_night_pair(
@@ -332,19 +449,21 @@ def register_night_pair(
     try:
         rows = []
         for wavelength, landsat_band in SWIR_TARGETS:
-            method = f"phase_cross_correlation EnMAP {wavelength} nm vs Landsat {landsat_band.upper()} (po korekcie)"
+            method = f"okno lawy EnMAP {wavelength} nm vs Landsat {landsat_band.upper()} (po korekcie)"
             n_common = 0
             try:
                 landsat_swir, _ = warp_to_grid(
                     find_band(landsat_scenes[0], (landsat_band,)), shift[0], shift[1], grid_path
                 )
-                enmap_swir = read_enmap_band(enmap_scene, wavelength, grid_path)
-                ref_mask = (landsat_swir != 0) & np.isfinite(landsat_swir)
-                mov_mask = (enmap_swir != 0) & np.isfinite(enmap_swir)
-                n_common = int((ref_mask & mov_mask).sum())
-                rows.append(
-                    match(product_id, "EnMAP-night", method, landsat_swir, enmap_swir,
-                          ref_mask, mov_mask)
+                tiles = pass_l1c_scenes(row) or [enmap_scene]
+                enmap_swir, used = read_enmap_pass_band(tiles, wavelength, grid_path)
+                zone = (static_mask(str(grid_path)) & (landsat_swir != 0) & (enmap_swir != 0)
+                        & np.isfinite(landsat_swir) & np.isfinite(enmap_swir))
+                found = hot_window_shift(landsat_swir, enmap_swir, zone)
+                # ZMIANA: przesunięcie dotyczy całego przelotu, więc zapisujemy je dla każdego kafla.
+                found["uwagi"] = f"{found['uwagi']}; kafle z lawą: {len(used)}/{len(tiles)}"
+                rows.extend(
+                    result(tile.rsplit("/", 1)[-1], "EnMAP-night", method, **found) for tile in tiles
                 )
             except Exception as exc:
                 rows.append(
@@ -442,11 +561,12 @@ def main() -> None:
     if args.metadata_summary:
         LOGGER.info("Wrote EnMAP metadata summary: %s", summarize_night_metadata())
     if args.night_pairs:
+        drop_shift_rows("EnMAP-night")
         candidates = find_pair_scenes()
         if SHIFTS_CSV.exists():
             shift_frame = pd.read_csv(SHIFTS_CSV)
             successful_landsat = shift_frame[
-                (shift_frame["sensor"] == "Landsat-night") & (shift_frame["status"] == "ok")
+                (shift_frame["sensor"] == "Landsat-night") & (shift_frame["status"].isin(LANDSAT_USABLE))
             ]
             landsat_shifts = {
                 str(row.product_id): (float(row.dx_m), float(row.dy_m))
@@ -496,6 +616,7 @@ def main() -> None:
     if args.day:
         # ZMIANA: referencja = ta sama, najlepsza dzienna scena co w register_landsat (wcześniej pierwsza
         # alfabetycznie scena dzienna, bez względu na chmury) oraz maska nodata i lawy dla referencji.
+        drop_shift_rows("EnMAP-day")
         reference = args.reference or select_reference_scenes(limit=1)[0]
         nir, _ = warp_to_grid(find_nir(reference), 0.0, 0.0, GRID_PATH)
         ref_mask = (nir != 0) & np.isfinite(nir) & ~static_mask(str(GRID_PATH))

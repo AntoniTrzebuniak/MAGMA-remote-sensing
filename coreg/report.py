@@ -169,13 +169,16 @@ def generate_report(shifts_csv: Path = SHIFTS_CSV) -> Path:
         f"- Liczba scen: **{len(frame)}**",
         f"- Sukcesy: **{int((frame['status'] == 'ok').sum())}**",
         f"- Porażki: **{len(failed)}**",
+        # ZMIANA: sceny Landsata z korektą systematyczną (mediana udanych scen albo 0 m dla L1TP).
+        f"- Korekta systematyczna: **{int((frame['status'] == 'systematyczna').sum())}**",
         "",
-        "| Zbiór | Liczba | OK | Porażka |",
-        "|---|---:|---:|---:|",
+        "| Zbiór | Liczba | OK | Systematyczna | Porażka |",
+        "|---|---:|---:|---:|---:|",
     ]
     for label, subset in groups:
         lines.append(
             f"| {label} | {len(subset)} | {int((subset['status'] == 'ok').sum())} "
+            f"| {int((subset['status'] == 'systematyczna').sum())} "
             f"| {int((subset['status'] == 'porażka').sum())} |"
         )
     lines += [

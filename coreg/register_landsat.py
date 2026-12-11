@@ -15,7 +15,6 @@ import rasterio
 from rasterio.features import rasterize
 from scipy.ndimage import binary_erosion, distance_transform_edt, gaussian_filter, sobel
 from scipy.ndimage import shift as nd_shift
-from scipy.optimize import minimize
 from skimage.registration import phase_cross_correlation
 
 from .grid import GRID_PATH, PIXEL_SIZE, build_grid, select_reference_scenes
@@ -42,10 +41,20 @@ COASTLINE_WATER_BUFFER_M = 1500.0
 # A 3 km corridor limits matching to stable coast features instead of variable inland temperatures.
 COASTAL_BAND_M = 3000.0
 MAX_COARSE_SHIFT_PX = 5.0
-SUBPIXEL_SEARCH_RADIUS_PX = 1.5
+# ZMIANA: zamiast optymalizacji Powella z interpolacją liniową korelacja liczona tylko dla przesunięć
+# całopikselowych w oknie +-2 px wokół zgrubnego piku, a część subpikselowa z paraboli przez 3 punkty.
+# Interpolacja liniowa wygładza obraz (najmocniej przy 0,5 px), więc przy szumie sztucznie podbijała
+# korelację i ciągnęła wynik do 0,5 px (test syntetyczny przy reliability ~0,42: błąd 0,31 px -> 0,07 px).
+INTEGER_SEARCH_PX = 2
+SYSTEMATIC_MIN_SCENES = 10
+# ZMIANA: poziomy, które bez wystarczającej liczby udanych scen dostają korektę 0 m. L1TP jest już
+# poprawione punktami kontrolnymi USGS; 4 udane sceny L1TP dały medianę (-6 m, +0,4 m), czyli ok. 0.
+ZERO_FALLBACK_LEVELS = ("L1TP",)
 # Calibrated against five low-cold-tail scenes and three high-cold-tail controls.
 MAX_COASTAL_COLD_FRACTION = 0.05
-MIN_RELIABILITY = 0.32
+# ZMIANA: 0,32 -> 0,29. Nowa korelacja (bez wygładzania przez interpolację) wychodzi ok. 10% niższa
+# niż stara przy tym samym obrazie (test syntetyczny: 0,38 zamiast 0,42), więc próg przeskalowany.
+MIN_RELIABILITY = 0.29
 MAX_RESIDUAL_PX = 0.3
 SHIFT_COLUMNS = [
     "product_id",
@@ -155,12 +164,39 @@ def gradient_features(image: np.ndarray, valid: np.ndarray, sigma: float = 1.0, 
     return np.nan_to_num(magnitude)
 
 
+def masked_correlation(
+    ref: np.ndarray,
+    mov: np.ndarray,
+    ref_support: np.ndarray,
+    moving_support: np.ndarray,
+    shift_rc: np.ndarray,
+) -> float:
+    # ZMIANA: order=0 przy całkowitym przesunięciu = dokładne przesunięcie pikseli, bez wygładzania.
+    moved = nd_shift(mov, shift_rc, order=0, mode="constant", cval=0)
+    moved_support = nd_shift(moving_support.astype(np.uint8), shift_rc, order=0, mode="constant", cval=0) > 0
+    common = ref_support & moved_support
+    if int(common.sum()) < 1000:
+        return -1.0
+    ref_values, moving_values = ref[common], moved[common]
+    if np.std(ref_values) == 0 or np.std(moving_values) == 0:
+        return -1.0
+    correlation = float(np.corrcoef(ref_values, moving_values)[0, 1])
+    return correlation if np.isfinite(correlation) else -1.0
+
+
+def parabola_offset(minus: float, centre: float, plus: float) -> float:
+    # ZMIANA: wierzchołek paraboli przez trzy sąsiednie wartości korelacji (w pikselach, -0,5..0,5).
+    curvature = minus - 2.0 * centre + plus
+    if not np.isfinite(curvature) or curvature >= 0:
+        return 0.0
+    return float(np.clip(0.5 * (minus - plus) / curvature, -0.5, 0.5))
+
+
 def phase_shift(
     reference: np.ndarray,
     moving: np.ndarray,
     reference_mask: np.ndarray,
     moving_mask: np.ndarray,
-    upsample_factor: int = 10,
 ) -> tuple[tuple[float, float], float]:
     """Return ((dx_m east, dy_m north), reliability) that align `moving` to `reference`."""
     if reference.shape != moving.shape or reference_mask.shape != reference.shape or moving_mask.shape != moving.shape:
@@ -172,9 +208,6 @@ def phase_shift(
     ref_support = binary_erosion(reference_mask, iterations=4)
     moving_support = binary_erosion(moving_mask, iterations=4)
 
-    # Masked phase correlation supplies a coarse integer-pixel shift. Its
-    # upsample_factor is not applied when masks are present, so refine the peak
-    # by maximizing masked Pearson correlation at subpixel offsets.
     masked_shift, _, _ = phase_cross_correlation(
         ref,
         mov,
@@ -192,46 +225,27 @@ def phase_shift(
             raise ValueError(f"coarse shift outside plausible range: {coarse_shift.tolist()}")
         LOGGER.debug("Masked phase peak was implausible; using unmasked coarse shift %s", coarse_shift)
 
-    def negative_correlation(shift_rc: np.ndarray) -> float:
-        moved = nd_shift(
-            mov, shift_rc, order=1, mode="constant", cval=0, prefilter=False
-        )
-        moved_support = nd_shift(
-            moving_support.astype(np.uint8),
-            shift_rc,
-            order=0,
-            mode="constant",
-            cval=0,
-        ) > 0
-        common = ref_support & moved_support
-        if int(common.sum()) < 1000:
-            return 1.0
-        ref_values, moving_values = ref[common], moved[common]
-        if np.std(ref_values) == 0 or np.std(moving_values) == 0:
-            return 1.0
-        correlation = float(np.corrcoef(ref_values, moving_values)[0, 1])
-        return -correlation if np.isfinite(correlation) else 1.0
-
-    radius = SUBPIXEL_SEARCH_RADIUS_PX
-    result = minimize(
-        negative_correlation,
-        coarse_shift,
-        method="Powell",
-        bounds=[
-            (coarse_shift[0] - radius, coarse_shift[0] + radius),
-            (coarse_shift[1] - radius, coarse_shift[1] + radius),
-        ],
-        options={"xtol": 1.0 / max(upsample_factor, 1), "ftol": 1e-6, "maxiter": 80},
-    )
-    if not np.isfinite(result.x).all() or not np.isfinite(result.fun):
-        raise ValueError("subpixel correlation refinement did not converge")
-    shift = result.x
-    reliability = max(0.0, -float(result.fun))
+    # ZMIANA: powierzchnia korelacji na siatce całopikselowej (5 x 5) i parabola wokół maksimum.
+    base = np.round(coarse_shift)
+    offsets = np.arange(-INTEGER_SEARCH_PX, INTEGER_SEARCH_PX + 1)
+    surface = np.array([
+        [masked_correlation(ref, mov, ref_support, moving_support, base + (i, j)) for j in offsets]
+        for i in offsets
+    ])
+    row, col = np.unravel_index(int(np.argmax(surface)), surface.shape)
+    peak = float(surface[row, col])
+    if peak <= -1.0:
+        raise ValueError("correlation surface has no valid overlap")
+    last = len(offsets) - 1
+    sub_row = parabola_offset(surface[row - 1, col], peak, surface[row + 1, col]) if 0 < row < last else 0.0
+    sub_col = parabola_offset(surface[row, col - 1], peak, surface[row, col + 1]) if 0 < col < last else 0.0
+    shift = base + (offsets[row] + sub_row, offsets[col] + sub_col)
+    reliability = max(0.0, peak)
     # ZMIANA: poprawny znak osi Y. shift = (wiersze, kolumny); wiersze rosną na południe, a Y na północ,
     # więc dy_m = -wiersze * piksel. Wcześniej dy_m = +wiersze * piksel i korekta szła w złą stronę.
     dx_m = float(shift[1]) * PIXEL_SIZE
     dy_m = -float(shift[0]) * PIXEL_SIZE
-    return (dx_m, dy_m), max(0.0, reliability)
+    return (dx_m, dy_m), reliability
 
 
 def add_cold_spot_mask(
@@ -528,6 +542,38 @@ def register_scene(
     return row
 
 
+def systematic_fallback(csv_path: Path = SHIFTS_CSV) -> None:
+    # ZMIANA: sceny, które nie przeszły rejestracji, dostają medianę przesunięcia udanych scen tego samego
+    # poziomu (L1GT / L1TP), o ile jest ich co najmniej SYSTEMATIC_MIN_SCENES. Udane sceny mają bardzo
+    # podobne przesunięcie, więc to błąd systematyczny produktu, a nie zależny od chmur w danej scenie.
+    if not csv_path.exists():
+        return
+    frame = pd.read_csv(csv_path)
+    landsat = frame["sensor"] == "Landsat-night"
+    level = frame["product_id"].str[5:9]
+    for name in sorted(level[landsat].unique()):
+        same = landsat & (level == name)
+        good = frame[same & (frame["status"] == "ok")]
+        todo = same & (frame["status"] != "ok")
+        if len(good) >= SYSTEMATIC_MIN_SCENES:
+            dx_m, dy_m = float(good["dx_m"].median()), float(good["dy_m"].median())
+            label = f"mediana {name} z {len(good)} scen"
+        elif name in ZERO_FALLBACK_LEVELS:
+            # ZMIANA: za mało udanych scen na medianę, ale produkt ma korektę GCP - przyjmujemy 0 m.
+            dx_m, dy_m = 0.0, 0.0
+            label = f"{name} bez korekty (GCP USGS; tylko {len(good)} udanych scen)"
+        else:
+            LOGGER.info("%s: %d udanych scen, za mało na korektę systematyczną", name, len(good))
+            continue
+        # ZMIANA: przy ponownym wywołaniu nie doklejamy etykiety drugi raz - zostaje pierwotna przyczyna porażki.
+        before = frame.loc[todo, "uwagi"].fillna("").astype(str).str.replace(r"^.*?wcześniej: ", "", regex=True)
+        frame.loc[todo, "uwagi"] = label + "; wcześniej: " + before
+        frame.loc[todo, ["dx_m", "dy_m"]] = [dx_m, dy_m]
+        frame.loc[todo, "status"] = "systematyczna"
+        LOGGER.info("%s: korekta systematyczna dx=%.1f m, dy=%.1f m dla %d scen", name, dx_m, dy_m, int(todo.sum()))
+    frame.to_csv(csv_path, index=False)
+
+
 def export_scene(scene: str, dx_m: float, dy_m: float, grid_path: Path, out_dir: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     product = scene.rsplit("/", 1)[-1]
@@ -549,11 +595,16 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=4, help="Concurrent scene workers")
     # ZMIANA: domyślnie shifts.csv jest czyszczony na starcie (wcześniej każde uruchomienie dopisywało duplikaty).
     parser.add_argument("--append", action="store_true", help="Dopisz do istniejącego shifts.csv")
+    # ZMIANA: korekta systematyczna osobno, na istniejącym shifts.csv, bez ponownej rejestracji.
+    parser.add_argument("--systematic-only", action="store_true", help="Tylko korekta systematyczna w shifts.csv")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     logging.getLogger("coreg.io_gcs").setLevel(logging.WARNING)
     logging.getLogger("gcsfs").setLevel(logging.WARNING)
     logging.getLogger("fsspec").setLevel(logging.WARNING)
+    if args.systematic_only:
+        systematic_fallback()
+        return
     if args.limit is not None and args.scene:
         parser.error("--limit and --scene cannot be combined")
     if args.limit is not None and args.limit < 1:
@@ -661,6 +712,8 @@ def main() -> None:
         successful,
         failed,
     )
+    # ZMIANA: na koniec korekta systematyczna dla scen bez udanej rejestracji.
+    systematic_fallback()
 
 
 if __name__ == "__main__":
