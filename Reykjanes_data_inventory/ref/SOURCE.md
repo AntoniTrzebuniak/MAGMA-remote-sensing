@@ -33,3 +33,8 @@
 - `source` niewypełnione przez NÍ dla 5 erupcji.
 - Wały Svartsengi i Grindavík 2023–2024 nie występują w OSM poza jednym odcinkiem; w większości
   objęte buforem 300 m wokół lawy, reszta pominięta (szerokość wału ≪ piksel TIRS 100 m).
+
+  rsr_L8.csv, rsr_L9.csv: band-average RSR OLI/OLI-2 (B6, B7), NASA (Ball_BA_RSR.v1.2, 2014; L9_OLI2_Ball_BA_RSR.v1.0, 2021), przez pakiet pyrsr 0.8.0 (GFZ, Apache-2.0); interpolacja do 1 nm, normalizacja do 1.
+
+  - rsr_L8.csv, rsr_L9.csv: względne odpowiedzi spektralne OLI (Landsat 8, Ball_BA_RSR v1.2) i OLI-2 (Landsat 9, L9_OLI2 v1.0), pasma B6 i B7, 1500–2400 nm co 1 nm, normalizowane do 1; wyciągnięte z pakietu pyrsr.
+  
